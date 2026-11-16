@@ -807,7 +807,7 @@ def save(
     return
 
 
-@app.cell(hide_code=True, expand_output=True)
+@app.cell(hide_code=True)
 def saved_table(DOMAIN_COLORS, mo, pl, saved_variograms):
     # The variograms in variograms.json, per sample height, parameter and domain
     _saved = pl.DataFrame(

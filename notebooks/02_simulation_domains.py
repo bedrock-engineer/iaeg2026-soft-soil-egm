@@ -566,7 +566,7 @@ def cross_sections_widget(Path, anywidget, mo, traitlets):
     return (CrossSections,)
 
 
-@app.cell(hide_code=True, expand_output=True)
+@app.cell(hide_code=True)
 def cross_sections(
     CrossSections,
     LITH_COLORS,
@@ -617,7 +617,7 @@ def cross_sections(
     return cross_sections, section_view
 
 
-@app.cell(hide_code=True, expand_output=True)
+@app.cell(hide_code=True)
 def domain_viewer(GeoSpeckleViewer, geotop_bimdf, mo, pdok_3d_buildings):
     # Made once, so it keeps its camera and its WebGL context; domain_viewer_objects fills it
     speckle_view = GeoSpeckleViewer(tilesets=[pdok_3d_buildings(geotop_bimdf)], height=525)
