@@ -8,7 +8,6 @@
 #     "geopandas==1.2.0",
 #     "mapclassify==2.11.0",
 #     "marimo",
-#     "marimo-lens==0.2.4",
 #     "matplotlib==3.11.2",
 #     "numpy==2.5.4",
 #     "obstore>=0.11.1",
@@ -46,7 +45,6 @@ def _():
     import pyproj
     import traitlets
     import zarr
-    from marimo_lens import Lens
     from obstore.store import HTTPStore
     from specklewidgets import GeoSpeckleViewer, models_gz
     from specklewidgets.bim import bim_objects
@@ -59,7 +57,6 @@ def _():
     return (
         GeoSpeckleViewer,
         HTTPStore,
-        Lens,
         Path,
         SOIL_BEHAVIOR_COLORS,
         alt,
@@ -79,14 +76,6 @@ def _():
         urlopen,
         zarr,
     )
-
-
-@app.cell
-def _(Lens):
-    # marimo-lens: select a region of any output and add a note for the notebook agent
-    lens = Lens()
-    lens
-    return
 
 
 @app.cell(hide_code=True)

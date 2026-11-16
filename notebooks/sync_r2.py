@@ -4,7 +4,6 @@
 #     "h5netcdf==1.8.2",
 #     "h5py==3.16.0",
 #     "marimo>=0.25.2",
-#     "marimo-lens==0.2.4",
 #     "numpy",
 #     "obstore>=0.11.1",
 #     "polars==2.1.0",
@@ -33,13 +32,11 @@ def imports():
     import obstore
     import polars as pl
     import xarray as xr
-    from marimo_lens import Lens
     from obstore.store import S3Store
     from wigglystuff import EnvConfig
 
     return (
         EnvConfig,
-        Lens,
         Path,
         S3Store,
         json,
@@ -51,14 +48,6 @@ def imports():
         urlsplit,
         xr,
     )
-
-
-@app.cell(hide_code=True)
-def lens_widget(Lens):
-    # marimo-lens: select a region of any output and add a note for the notebook agent
-    lens = Lens()
-    lens
-    return
 
 
 @app.cell(hide_code=True)
