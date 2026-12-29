@@ -1,11 +1,11 @@
-// The notebooks' CrossSections widget (notebooks/cross_sections.js) on the page, on a StaticModel as the
-// GeoSpeckleViewer is, with the traits the GeoBIM notebook sets: the cells of the kept SBTn zones, the
+// The notebooks' CrossSections widget (notebooks/cross_sections.js) on the page, on a StaticModel, with
+// the traits the GeoBIM notebook sets: the cells of the kept SBTn zones, the
 // CPTs' qc, the building's footprint, and the Color by choice above it, with a dropdown under it for the
 // parameters that have more than one view.
 import type { RenderProps } from "@anywidget/types";
 import crossSections from "../../notebooks/cross_sections.js";
 import simulationDomains from "../../notebooks/simulation_domains.json";
-import { StaticModel } from "../vendor/geospeckle-viewer/static-model";
+import { StaticModel } from "./baseline/static-model.ts";
 import type { Sample } from "./cpt-samples.ts";
 import { type CrossSectionsModel, crossSectionTraits, quantile } from "./cross-section-traits.ts";
 import { LITHOLOGY_CLASSES, legendOf } from "./geotop.ts";

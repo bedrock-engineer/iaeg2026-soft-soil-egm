@@ -1,10 +1,8 @@
-import { CameraController } from "@speckle/viewer";
-import { Vector3 } from "three";
-import { loadR2Model } from "./load-model";
-// The bimpolars demo layout and interactions, with model traits decoded from R2 at runtime.
-import { mountGeoSpeckleViewer } from "../../vendor/geospeckle-viewer/index";
+// The bimpolars demo's layout and interactions, with the models read from R2 at runtime.
+import { PDOK_3D_BUILDINGS, type Point, RD_NEW, Viewer } from "@bedrock-engineer/kijkdoos";
 import type { Basemap, FootprintMap } from "./footprint-map";
 import { type Footprints, selectedFootprints } from "./footprints";
+import { loadR2Model, type SoilElement } from "./load-model";
 import { splitter } from "./splitter";
 import { classifySamples, readReadings, samplesOf } from "../cpt-samples.ts";
 import { CPT_PARAMETERS, type CptParameter, mountCptPlot } from "../cpt-plot.ts";
@@ -12,13 +10,13 @@ import { mountCrossSections } from "../cross-sections.ts";
 import { gammaMissing, SoilModel } from "../soil-model.ts";
 import { viewerControls, zoneCheckboxes } from "../viewer-controls.ts";
 
-/**
- * Where the camera starts, in the viewer's world (the GeoTOP site grid: m from RD 122,100 488,750, and
- * m NAP): west of the volumes, looking east along the pit at the building
- */
+/** The site in RD New and m NAP, and what to add to NAP there for heights above the ellipsoid (m) */
+const SITE = { crs: RD_NEW, center: [122100, 488750, 0] as Point, geoidHeight: 42.96 };
+
+/** Where the camera starts: west of the volumes, looking east along the pit at the building */
 const START_VIEW = {
-  position: [-440, 30, 132] as [number, number, number],
-  target: [-30, -25, 0] as [number, number, number],
+  position: [121555, 488794, 166] as Point,
+  target: [122070, 488725, 0] as Point,
 };
 
 /** m, the samples' height: the cells' */
@@ -115,16 +113,16 @@ function describe(
   card: HTMLElement,
   ids: string[],
   footprints: Footprints,
-  selected: Record<string, unknown>[],
+  soil: Map<string, SoilElement>,
 ) {
   const { features, storeys } = selectedFootprints(footprints, ids);
   const lines: HTMLElement[] = [];
-  const properties = (selected[0]?.properties ?? {}) as Record<string, Record<string, unknown>>;
-  const set = PROPERTY_SETS.find((name) => properties[name]);
-  if (ids.length === 1 && set) {
+  const element = soil.get(ids[0]);
+  const set = PROPERTY_SETS.find((name) => element?.properties[name]);
+  if (ids.length === 1 && element && set) {
     lines.push(paragraph("class", set === "CPT" ? "Interpreted CPT layer" : "SBTn volume"));
-    lines.push(paragraph("name", String(selected[0].name)));
-    lines.push(statistics(properties[set]));
+    lines.push(paragraph("name", element.name));
+    lines.push(statistics(element.properties[set]));
     card.replaceChildren(...lines);
     return;
   }
@@ -226,7 +224,7 @@ async function main() {
   sideBySide.addEventListener("change", placeCard);
   placeCard();
 
-  const { home, site, model: loadingModel } = loadR2Model();
+  const { home, site, models: loadingModels } = loadR2Model();
   void soilSections(site.then(({ ring }) => ring));
 
   // The map opens as soon as the model file's metadata gives the building's bounds, so that it moves
@@ -269,58 +267,46 @@ async function main() {
   /** Runs use on the map once it is open, if it opens */
   const onMap = (use: (map: FootprintMap) => void) => void opening?.then(use);
 
+  const attempt = (what: string, promise: Promise<void>) =>
+    void promise.catch((error: unknown) => {
+      console.error(`${what} failed to load`, error);
+      byId("viewer-problems").append(paragraph("", `${what} failed to load.`));
+    });
+
   try {
-    const { state, objects, groups, footprints: all, tiles } = await loadingModel;
+    const viewer = await Viewer.create(byId<HTMLDivElement>("viewer"), SITE);
+    viewer.on("credits", (credits) => {
+      byId("viewer-credits").textContent = credits.join(" · ");
+    });
+    viewer.groundOpacity = 0;
+    viewer.lookFrom(START_VIEW.position, START_VIEW.target);
+    const { models, groups, footprints: all, soil } = await loadingModels;
     footprints = all;
     onMap((map) => map.setFootprints(all));
+    models.forEach((model) => viewer.addModel(model));
 
-    // The viewer fills its pane: its height trait follows the pane's. The ground map starts hidden
-    const { model, loaded, viewer } = mountGeoSpeckleViewer(byId("viewer"), {
-      ...state,
-      ground_map: {},
-      objects_gz: objects,
-      height: viewerPane.clientHeight,
-    });
-    new ResizeObserver(() => model.set("height", viewerPane.clientHeight)).observe(viewerPane);
-    void tiles.catch(error => {
-      console.error("3D BAG context could not load", error);
-      const notice=paragraph("context-warning", `3D BAG could not load: ${error}`);
-      viewerPane.append(notice);
-    });
-
-    // A click in the viewer reports the elements' applicationIds: the rows' ids
-    model.on("change:selected", () => {
-      const selected = model.get("selected");
-      ids = selected.map((element) => element.applicationId as string);
+    viewer.on("select", (selected) => {
+      ids = selected;
       card.dataset.ids = JSON.stringify(ids);
       card.dataset.drawn = "[]";
-      describe(card, ids, all, selected);
+      describe(card, ids, all, soil);
       onMap((map) => {
         map.select(ids);
-        // What the map draws once it is still, for the headless test (e2e/site.test.mjs)
+        // What the map draws once it is still, for a headless test
         map.map.once("idle", () => {
           card.dataset.drawn = JSON.stringify(map.drawnSelection());
         });
       });
     });
-    // What the viewer reports, for the headless test
-    model.on("change:object_count", () => {
-      viewerPane.dataset.objectCount = String(model.get("object_count"));
-    });
-    model.on("change:surroundings", () => {
-      viewerPane.dataset.surroundings = JSON.stringify(model.get("surroundings"));
-    });
 
-    await loaded;
-    const speckle = await viewer;
-    // From START_VIEW, with the near plane fitted to it: it still holds for the default view, far away
-    const camera = speckle.getExtension(CameraController);
-    camera.setCameraView(
-      { position: new Vector3(...START_VIEW.position), target: new Vector3(...START_VIEW.target) },
-      false,
+    viewerControls(form, viewer, groups, attempt);
+    const { ring } = await site;
+    // Without the buildings that stand where the building of the model comes
+    const buildings = viewer.addTiles(PDOK_3D_BUILDINGS, [ring as Array<[number, number]>]);
+    attempt(
+      "The 3D buildings",
+      buildings.then(() => viewer.showTiles(PDOK_3D_BUILDINGS, form.buildings.checked)),
     );
-    camera.updateCameraPlanes();
-    viewerControls(form, model, speckle, groups, state.ground_map, tiles);
     loading.hidden = true;
   } catch (error) {
     console.error("The page failed to load", error);

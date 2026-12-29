@@ -2,19 +2,18 @@
 // page's own modules: npm run check. Needs the internet (R2); behind a proxy, Node 22 needs
 // NODE_USE_ENV_PROXY=1.
 import { strict as assert } from "node:assert";
-import { asyncBufferFromUrl, parquetReadObjects } from "hyparquet";
-import { compressors } from "hyparquet-compressors";
+import { type Mesh, meshCrs, openParquet, partsOf, readRows } from "../src/bim-parquet.ts";
 import { classifySamples, readReadings, samplesOf } from "../src/cpt-samples.ts";
 import { crossSectionTraits } from "../src/cross-section-traits.ts";
 import { buildingFootprint, modelParquetUrl } from "../src/project-geometry.ts";
-import { between, siteCrs } from "../src/site-crs.ts";
 import { gammaMissing, SOIL_MODEL_URL, SoilModel } from "../src/soil-model.ts";
 
 const SAMPLE_HEIGHT = 0.25;
 
 async function read(url: string, columns: string[]) {
-  const file = await asyncBufferFromUrl({ url });
-  return (await parquetReadObjects({ file, columns, compressors })) as Record<string, any>[];
+  const parquet = await openParquet(url);
+  const [rows, crs] = await Promise.all([readRows<Record<string, any>>(parquet, columns), meshCrs(parquet)]);
+  return { rows, crs };
 }
 
 function bbox(points: number[][]) {
@@ -35,21 +34,27 @@ const [grid, readings, gamma, building, layers, volumes] = await Promise.all([
   soil.grid(),
   readReadings(),
   gammaMissing(),
-  read(modelParquetUrl, ["mesh", "geog", "bim_crs"]),
-  read(`${SOIL_MODEL_URL}cpts_interpreted_25cm.parquet`, ["properties", "bim_crs"]),
-  read(`${SOIL_MODEL_URL}sbtn_volumes_25cm.parquet`, ["mesh", "bim_crs"]),
+  read(modelParquetUrl, ["mesh", "geog"]),
+  read(`${SOIL_MODEL_URL}cpts_interpreted_25cm.parquet`, ["properties"]),
+  read(`${SOIL_MODEL_URL}sbtn_volumes_25cm.parquet`, ["mesh"]),
 ]);
 
-// The CRSs: the building in the soil's CRS, and the volumes, as the notebook has them
-const buildingCrs = siteCrs(building.find((r) => r.bim_crs).bim_crs);
-const soilCrs = siteCrs(volumes[0].bim_crs);
-const toSoil = between(buildingCrs, soilCrs);
-const vertices = (rows: Record<string, any>[]) =>
-  rows.flatMap((r) => {
-    const v: number[] = r.mesh?.vertices ?? [];
-    return Array.from({ length: v.length / 3 }, (_, i) => [v[3 * i], v[3 * i + 1], v[3 * i + 2]]);
-  });
-const [bx, by, bz] = bbox(vertices(building).map(toSoil));
+// The building and the volumes where the 3D view puts them, in the soil's CRS
+const soilCrs = volumes.crs;
+/** A point through a 4x4 matrix, column by column */
+const through = (m: ArrayLike<number>, [x, y, z]: number[]) =>
+  [0, 1, 2].map((i) => m[i] * x + m[4 + i] * y + m[8 + i] * z + m[12 + i]);
+const IDENTITY = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+const vertices = ({ rows, crs }: Awaited<ReturnType<typeof read>>) =>
+  rows
+    .flatMap(({ mesh }) => (mesh ? partsOf("", mesh as Mesh) : []))
+    .flatMap(({ positions, matrix = IDENTITY }) =>
+      Array.from({ length: positions.length / 3 }, (_, i) => {
+        const point = [positions[3 * i], positions[3 * i + 1], positions[3 * i + 2]];
+        return soilCrs.fromRd(through(crs.matrix, through(matrix, point)));
+      }),
+    );
+const [bx, by, bz] = bbox(vertices(building));
 console.log("    building in the GeoTOP CRS", { x: bx, y: by, z: bz });
 assert(close(bx[0], -66, 0.1) && close(bx[1], 18.6, 0.1), "building x");
 assert(close(by[0], -33, 0.1) && close(by[1], 32, 0.1), "building y");
@@ -58,12 +63,7 @@ const [vx, vy, vz] = bbox(vertices(volumes));
 console.log("    volumes in the GeoTOP CRS", { x: vx, y: vy, z: vz });
 assert(close(vx[0], -300, 0.01) && close(vx[1], 300, 0.01) && close(vy[0], -250, 0.01) && close(vy[1], 250, 0.01));
 assert(close(vz[0], -36.25, 0.01) && close(vz[1], 1.25, 0.01));
-// And the round trip into the building's CRS, as the viewer gets them
-const back = between(soilCrs, buildingCrs);
-const [x0, y0, z0] = [12.3, -45.6, -7.8];
-const there = toSoil(back([x0, y0, z0]));
-assert(close(there[0], x0, 1e-6) && close(there[1], y0, 1e-6) && close(there[2], z0, 1e-6), "round trip");
-console.log("ok  the building and the volumes line up, as bpl.to_crs puts them");
+console.log("ok  the building and the volumes line up, as bim.to_crs puts them");
 
 // The samples
 const all = samplesOf(readings, SAMPLE_HEIGHT);
@@ -75,7 +75,7 @@ check("usable samples", usable.length, 8901);
 // Against the layers of the interpreted CPTs: only the 33 in the column where the grid gives a lower
 // ground may differ
 const byCpt = new Map<string, Array<Record<string, any>>>();
-for (const { properties } of layers) {
+for (const { properties } of layers.rows) {
   const layer = properties.CPT;
   byCpt.set(layer.bro_id, [...(byCpt.get(layer.bro_id) ?? []), layer]);
 }
@@ -92,7 +92,7 @@ check(
 );
 
 // The cross sections' traits
-const { outline, ring } = buildingFootprint(building.filter((r) => r.geog).map((r) => r.geog));
+const { outline, ring } = buildingFootprint(building.rows.filter((r) => r.geog).map((r) => r.geog));
 const xs = ring.map((p) => p[0]);
 const ys = ring.map((p) => p[1]);
 console.log("    footprint", { area_m2: outline.properties!.area_m2, x: [Math.min(...xs), Math.max(...xs)], y: [Math.min(...ys), Math.max(...ys)] });

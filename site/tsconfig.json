@@ -14,5 +14,5 @@
     "allowImportingTsExtensions": true,
     "allowJs": true
   },
-  "include": ["src", "vite.config.ts", "vendor/**/*.ts"]
+  "include": ["src", "vite.config.ts"]
 }
