@@ -2,16 +2,15 @@
 
 Published at <https://bedrock-engineer.github.io/iaeg2026-soft-soil-egm/>.
 
-The page follows `notebooks/amsterdam_noord_geobim.py` from top to bottom: the GeoSpeckleViewer with
-the building on its soft-soil engineering geological model, the CrossSections widget through the
-model's cells, and the profile of the selected CPT. Everything is read in the browser from public
+The page follows `notebooks/amsterdam_noord_geobim.py` from top to bottom: a
+[kijkdoos](https://github.com/bedrock-engineer/kijkdoos) viewer with the building on its soft-soil
+engineering geological model, the CrossSections widget through the model's cells, and the profile of the selected CPT. Everything is read in the browser from public
 Cloudflare R2: no checked-in data, generated input files or Python process.
 
-It reuses the actual [bimpolars demo](https://bedrock-engineer.github.io/bimpolars/)
-from [specklestuff/site](https://github.com/bedrock-engineer/specklestuff/tree/main/site):
-its HTML layout, CSS, draggable 60/40 split, native GeoSpeckleViewer, footprint map,
-basemap controls, selection cards, and shift-click selection. The model and intro are
-adapted to Amsterdam Noord. BRO location layers are the additional map control.
+The page in `src/baseline` started as a copy of the bimpolars demo in
+[specklestuff/site](https://github.com/bedrock-engineer/specklestuff/tree/main/site) (Apache-2.0,
+license included): its layout, draggable 60/40 split, footprint map, basemap controls, selection
+card and shift-click selection. BRO location layers are the additional map control.
 
 ## The header and the loading stills
 
@@ -19,53 +18,46 @@ The header ends in the repository's GitHub mark, right of the chevron and outsid
 `<summary>`, so that it stays in sight with the intro collapsed. Until they are in, the viewer
 pane, the cross sections and the CPT plot show a still of themselves faded under their loading
 message: `src/baseline/still-3d.webp`, `still-sections.webp` and `still-cpt.webp`, cropped from
-joost's screenshots of the loaded page (the view without the Layers button, the sections and the
-plot from their Color by and Plot rows down to their captions). Retake them when the models, the
-camera or the widgets change, from a screenshot in a browser with a GPU (headless Chromium's
-software WebGL stripes the faces, and the cloud container can't load OSM and PDOK): crop, scale to
-1 CSS pixel per pixel, greyscale, WebP quality 50 (15 to 25 KB each).
+screenshots of the loaded page (the view without the Layers button, the sections and the plot from
+their Color by and Plot rows down to their captions). Retake them when the models, the camera or the
+widgets change: crop, scale to 1 CSS pixel per pixel, greyscale, WebP quality 50 (15 to 45 KB each).
+Headless Chromium draws the 3D view well too, but takes half a minute to finish its lines and shading.
 
 ## The viewer
 
 The browser reads architecture and structure directly from the public model:
 <https://r2.eu.bedrock.engineer/nl-amsterdam-noord/rvt_advanced_sample_combined_arch_str.parquet>,
-and beside it the soil's BimDataFrames from <https://r2.eu.bedrock.engineer/nl-amsterdam-noord/>:
+and beside it the soil's BIM DataFrames from <https://r2.eu.bedrock.engineer/nl-amsterdam-noord/>:
 `cpts_interpreted_25cm.parquet` (a cylinder per CPT layer) and `sbtn_volumes_25cm.parquet` (a volume
-per most likely SBTn zone). Hyparquet reads the mesh/material columns and decodes the GeoParquet WKB
-coordinates. The runtime adapter creates native viewer objects, one model each, and matching
-per-element map footprints.
+per most likely SBTn zone). `src/bim-parquet.ts` reads them with hyparquet and turns the `mesh` column
+into kijkdoos' parts, both as bimpolars 0.2 writes it (like glTF, with the CRS in the file's metadata)
+and as it was before (coordinates in the CRS of the `bim_crs` column). The `geog` column becomes the
+footprints on the map.
 
 The page uses what comes in as it comes (`loadR2Model`), so that the map moves at once (joost): the
 map opens on the `geog` bbox in the model file's GeoParquet metadata, as soon as the file's footer
 is read; the building's outline follows from the light columns (`geog` and the ids), which the
 cross sections wait for too; the footprints and the viewer's models follow once the meshes are
-decoded and built. Both reads of the model share the file and its metadata, and fetch only their
+decoded. Both reads of the model share the file and its metadata, and fetch only their
 own columns.
 
-Each frame's CRS is a site grid on RD New + NAP. The building is published in the soil's ("GeoTOP
-georeferenced BIM CRS", meters, z in m NAP); `src/site-crs.ts` reads the affine transformation and
-vertical offset from each frame's `bim_crs` PROJJSON and moves the soil into the building's CRS
-whatever it is, as `bpl.to_crs(frame, building.crs)` does in the notebook (an earlier building CRS
-was in millimeters and turned). Paired site and geographic vertices recover
-the ECEF-to-site transform for the OpenStreetMap ground plane and surrounding PDOK 3D BAG buildings,
-which cover the volumes' extent.
-The building outline is unioned in RD New meters at 1 mm horizontal precision;
-its largest polygon is used for the map outline, hiding overlapping context buildings, and the
-footprint in the cross sections.
+The viewer draws in RD New and m NAP. Each file's CRS is a site grid on it ("GeoTOP georeferenced BIM
+CRS", meters, z in m NAP); `src/site-crs.ts` makes the matrix to RD New + NAP from the affine
+transformation and vertical offset in its PROJJSON. The map (PDOK) and its terrain (Mapterhorn) load
+when they are first shown, half see-through so that the soil stays in sight. The building outline is
+unioned in RD New meters at 1 mm horizontal precision; its largest polygon is used for the map
+outline, for leaving out the 3D BAG's building on the same spot, and for the footprint in the cross
+sections.
 
 Over the viewer's top left corner are the notebook's checkboxes, open side by side and folded to
-"Layers" on a phone: the ground map and 3D BAG, the architecture,
-structure, interpreted CPTs and SBTn volumes, and each kept zone's volume. The models stay loaded:
-their elements hide with the viewer's FilteringExtension, so the camera keeps its place, and the
-ground map and tilesets are traits of their own, so toggling them sends no models again.
-`vendor/geospeckle-viewer` differs from upstream in one place for this: `mountGeoSpeckleViewer`
-also returns the Speckle viewer. Selecting a CPT layer or volume shows its property set's
-statistics on the card.
+"Layers" on a phone: the map and the 3D buildings, the architecture, structure, interpreted CPTs and
+SBTn volumes, and each kept zone's volume. The models stay loaded and the camera keeps its place.
+Selecting a CPT layer or volume shows its property set's statistics on the card.
 
 ## The cross sections and the CPT plot
 
-`notebooks/cross_sections.js`, the notebooks' anywidget, renders on a StaticModel as the viewer
-does (`src/cross-sections.ts`), with the traits the GeoBIM notebook sets
+`notebooks/cross_sections.js`, the notebooks' anywidget, renders on a StaticModel
+(`src/cross-sections.ts`), with the traits the GeoBIM notebook sets
 (`src/cross-section-traits.ts`) and a Color by choice above it: the soil behavior type, an SBTn
 probability (the most likely zone's or a zone's), the median or spread of qc, fs or Ic, the simulation
 domain, or GeoTOP's stratigraphic unit or lithology class, with a dropdown under the radio for the
@@ -111,12 +103,7 @@ npm run check   # the samples, zones, CRSs and the sections' start against the n
 ```
 
 Internet access and the public services' CORS/range support are required (`npm run check` too:
-behind a proxy, Node 22 needs `NODE_USE_ENV_PROXY=1`). The native viewer and page source are
-vendored under `vendor/geospeckle-viewer` and `src/baseline` from bedrock-engineer/specklestuff
-(Apache-2.0; license included). The upstream demo precomputes viewer traits;
-`src/baseline/load-model.ts` replaces that pipeline with browser runtime Parquet loading.
-`bro-locations.ts` adds the BRO overlay. The rest of the baseline's interaction and rendering code
-is retained.
+behind a proxy, Node 22 needs `NODE_USE_ENV_PROXY=1`).
 
 `npm run check` checks, from R2: the building and the volumes line up in one CRS; 8,961 samples,
 8,901 usable; 33 samples whose zone differs from their layer in `cpts_interpreted_25cm.parquet`, all

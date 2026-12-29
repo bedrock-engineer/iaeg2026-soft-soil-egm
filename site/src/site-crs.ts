@@ -1,7 +1,6 @@
-// The georeferenced BIM CRSs of the BimDataFrames, from their bim_crs column: a site grid derived from
+// The georeferenced BIM CRSs of the BIM DataFrames: a site grid derived from
 // RD New by an affine transformation, and a site z derived from NAP by an offset, such as the soil's
 // "GeoTOP georeferenced BIM CRS" in meters around 122,100 488,750, or one in millimeters and turned.
-// This is the browser's bpl.to_crs(frame, building.crs): both through RD New + NAP, exactly.
 
 type Unit = string | { conversion_factor: number };
 interface Parameter {
@@ -24,6 +23,8 @@ export interface SiteCrs {
   name: string;
   /** Meters per unit of its x, y and z: the building's CRS has been in millimeters */
   unit: number;
+  /** The 4x4 matrix from site coordinates to RD New and m NAP, column by column */
+  matrix: number[];
   /** Site coordinates, in the CRS's units, to RD New and m NAP */
   toRd(point: number[]): [number, number, number];
   /** RD New and m NAP to site coordinates */
@@ -56,9 +57,17 @@ export function siteCrs(projjson: string | Record<string, unknown>): SiteCrs {
   );
   const [offset] = vertical.conversion.parameters.map(({ value, unit }) => value * meters(unit));
   const determinant = p.A1 * p.B2 - p.A2 * p.B1;
+  const x0 = (p.A2 * p.B0 - p.B2 * p.A0) / determinant;
+  const y0 = (p.B1 * p.A0 - p.A1 * p.B0) / determinant;
   return {
     name: crs.name,
     unit: xUnit,
+    matrix: [
+      p.B2 / determinant, -p.B1 / determinant, 0, 0,
+      -p.A2 / determinant, p.A1 / determinant, 0, 0,
+      0, 0, zUnit, 0,
+      x0, y0, -offset, 1,
+    ],
     toRd([x, y, z = 0]) {
       const [dx, dy] = [x - p.A0, y - p.B0];
       return [(p.B2 * dx - p.A2 * dy) / determinant, (p.A1 * dy - p.B1 * dx) / determinant, z * zUnit - offset];
@@ -67,9 +76,4 @@ export function siteCrs(projjson: string | Record<string, unknown>): SiteCrs {
       return [p.A0 + p.A1 * x + p.A2 * y, p.B0 + p.B1 * x + p.B2 * y, (z + offset) / zUnit];
     },
   };
-}
-
-/** From one site CRS to another */
-export function between(from: SiteCrs, to: SiteCrs) {
-  return (point: number[]) => to.fromRd(from.toRd(point));
 }

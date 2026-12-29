@@ -1,17 +1,12 @@
 // The GeoBIM notebook's checkboxes beside its viewer, under the page's: the context, the models and the
-// SBTn volumes one by one. The models stay loaded: their elements hide with the viewer's
-// FilteringExtension, so that the camera stays where it is. The ground map and the 3D BAG are traits,
-// set without sending the models again.
-import { FilteringExtension, type Viewer } from "@speckle/viewer";
-import type {
-  GeoSpeckleViewerModel,
-  GroundMap,
-  StaticModel,
-  Tileset,
-} from "../vendor/geospeckle-viewer/index";
+// SBTn volumes one by one. The models stay loaded, so that the camera stays where it is.
+import { MAPTERHORN, PDOK_3D_BUILDINGS, PDOK_MAP, type Viewer } from "@bedrock-engineer/kijkdoos";
 import { KEPT_ZONES, zoneColor, zoneLabel } from "./soil-model.ts";
 
-/** The viewer ids of the elements behind each checkbox */
+/** How solid the map is: the soil stays in sight through it */
+const MAP_OPACITY = 0.5;
+
+/** The ids of the elements behind each checkbox */
 export interface Groups {
   architecture: string[];
   structure: string[];
@@ -37,45 +32,39 @@ export function zoneCheckboxes(group: HTMLElement) {
   }
 }
 
+/** @param attempt Tells in the viewer when what it loads fails */
 export function viewerControls(
   form: HTMLFormElement,
-  model: StaticModel<GeoSpeckleViewerModel>,
   viewer: Viewer,
   groups: Groups,
-  groundMap: GroundMap,
-  tiles: Promise<Tileset>,
+  attempt: (what: string, loading: Promise<void>) => void,
 ) {
   const checked = (name: string) => (form.elements.namedItem(name) as HTMLInputElement).checked;
-  const filtering = viewer.createExtension(FilteringExtension);
 
   function showElements() {
-    const hidden = [
+    const hidden = new Set([
       ...(checked("architecture") ? [] : groups.architecture),
       ...(checked("structure") ? [] : groups.structure),
       ...(checked("cpts") ? [] : groups.cpts),
       ...KEPT_ZONES.flatMap((zone) =>
         checked("volumes") && checked(`zone-${zone}`) ? [] : (groups.volumes.get(zone) ?? []),
       ),
-    ];
-    filtering.resetFilters();
-    if (hidden.length) {
-      filtering.hideObjects(hidden, undefined, true);
-    }
-    viewer.requestRender();
+    ]);
+    viewer.filter((id) => !hidden.has(id));
   }
 
-  // Each its own trait, so that the one does not load the other again
-  const showMap = () => model.set("ground_map", checked("map") ? groundMap : {});
-  let tileset: Tileset | null = null;
-  const showBuildings = () => model.set("tilesets", checked("buildings") && tileset ? [tileset] : []);
-  void tiles.then(
-    (loaded) => {
-      tileset = loaded;
-      showBuildings();
-    },
-    // The page says so in the viewer
-    () => {},
-  );
+  // The map and its terrain load when they are first shown
+  let hasMap = false;
+  function showMap() {
+    viewer.groundOpacity = checked("map") ? MAP_OPACITY : 0;
+    if (checked("map") && !hasMap) {
+      hasMap = true;
+      attempt("The map", viewer.setMap(PDOK_MAP));
+      attempt("The terrain", viewer.setTerrain(MAPTERHORN));
+    }
+  }
+
+  const showBuildings = () => viewer.showTiles(PDOK_3D_BUILDINGS, checked("buildings"));
 
   form.addEventListener("change", (event) => {
     const name = (event.target as HTMLInputElement).name;
