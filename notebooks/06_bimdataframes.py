@@ -1,23 +1,18 @@
 # /// script
 # requires-python = ">=3.12"
 # dependencies = [
-#     "bimpolars[speckle]",
+#     "bimpolars>=0.2",
 #     "h5netcdf==1.8.2",
 #     "h5py==3.16.0",
+#     "kijkdoos>=0.2",
 #     "marimo>=0.25.2",
 #     "numpy",
-#     "polars==2.1.0",
+#     "polars>=2.2",
 #     "pyarrow",
 #     "pyproj==3.8.0",
 #     "pyvista",
-#     "specklewidgets",
-#     "wigglystuff==0.5.36",
 #     "xarray==2026.9.0",
 # ]
-#
-# [tool.uv.sources]
-# bimpolars = { git = "https://github.com/bedrock-engineer/bimpolars" }
-# specklewidgets = { git = "https://github.com/bedrock-engineer/specklestuff" }
 # ///
 
 import marimo
@@ -29,9 +24,9 @@ app = marimo.App(width="medium")
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
-    # BimDataFrames
+    # BIM DataFrames
 
-    A classified run from `05_cpt_classification.py` as two bimpolars BimDataFrames, in the same site CRS as the
+    A classified run from `05_cpt_classification.py` as two bimpolars BIM DataFrames, in the same site CRS as the
     GeoTOP voxels of `01_get_data.py`, written as GeoParquet to `data/bimdataframes/` for `sync_r2.py`:
 
     - **The interpreted CPTs:** each CPT's samples of the run's height, classified with `robertson` as in `05`.
@@ -50,43 +45,35 @@ def _():
     import json
     from pathlib import Path
 
-    import bimpolars as bpl
+    import bimpolars as bim
+    import kijkdoos
     import marimo as mo
     import numpy as np
     import polars as pl
     import pyproj
     import pyvista as pv
     import xarray as xr
-    from specklewidgets import GeoSpeckleViewer, models_gz
-    from specklewidgets.bim import bim_objects
-    from specklewidgets.geo import pdok_3d_buildings
-    from specklewidgets.server import DEFAULT_SERVER, local_client, send, token_client
-    from wigglystuff import EnvConfig
+    from bimpolars.mesh import SourceMesh, Style, mesh_frame
 
     from cpt_robertson_classification import SOIL_BEHAVIOR_COLORS, SOIL_BEHAVIOR_TYPES, robertson
 
     # RD New + NAP to WGS 84 follows RDNAPTRANS2018 only with the NSGI grids, which PROJ fetches
     pyproj.network.set_network_enabled(True)
     return (
-        DEFAULT_SERVER,
-        EnvConfig,
-        GeoSpeckleViewer,
         Path,
         SOIL_BEHAVIOR_COLORS,
         SOIL_BEHAVIOR_TYPES,
-        bim_objects,
-        bpl,
+        SourceMesh,
+        Style,
+        bim,
         json,
-        local_client,
+        kijkdoos,
+        mesh_frame,
         mo,
-        models_gz,
         np,
-        pdok_3d_buildings,
         pl,
         pv,
         robertson,
-        send,
-        token_client,
         xr,
     )
 
@@ -114,7 +101,7 @@ def inputs(Path, mo):
 
 
 @app.cell(hide_code=True)
-def read_inputs(DATA_DIR, SOIL_BEHAVIOR_TYPES, VOXEL, bpl, mo, pl):
+def read_inputs(DATA_DIR, SOIL_BEHAVIOR_TYPES, VOXEL, bim, mo, pl):
     _voxels_path, _geotop_path = DATA_DIR / "voxel_domains.parquet", DATA_DIR / "geotop_bimdf.parquet"
     mo.stop(
         not (_voxels_path.exists() and _geotop_path.exists()),
@@ -124,7 +111,7 @@ def read_inputs(DATA_DIR, SOIL_BEHAVIOR_TYPES, VOXEL, bpl, mo, pl):
     # The ground per GeoTOP column: the top of its highest voxel
     ground_levels = voxels.group_by("x", "y").agg((pl.col("z").max() + VOXEL / 2).alias("ground_level"))
     # The CRS the GeoTOP voxels lie in, so that the CPTs and volumes line up with them
-    site_crs = bpl.read_parquet(_geotop_path).crs
+    site_crs = bim.bim_crs(bim.read_parquet(_geotop_path))
     SBTN_LABELS = {_zone: f"{_zone} {_name}" for _zone, _name in SOIL_BEHAVIOR_TYPES.items()}
     return SBTN_LABELS, ground_levels, site_crs, voxels
 
@@ -190,42 +177,44 @@ def merge_statistics(pl):
 
 
 @app.cell(hide_code=True)
-def bim_elements(SOIL_BEHAVIOR_COLORS, bpl, np, pl, site_crs):
+def bim_elements(
+    SOIL_BEHAVIOR_COLORS,
+    SourceMesh,
+    Style,
+    bim,
+    mesh_frame,
+    pl,
+    site_crs,
+):
     def elements(frame, vertices, faces, property_set):
-        """A BimDataFrame in the site CRS, one row per row of frame, which holds its id, name, sbtn and
+        """A BIM DataFrame in the site CRS, one row per row of frame, which holds its id, name, sbtn and
         sbtn_zone. Each has vertices (n × 3) in RD New + NAP and triangles (m × 3), in its SBTn's color; frame
         without id and name becomes its property set."""
-        _bounds = np.array([[*_v.min(axis=0), *_v.max(axis=0)] for _v in vertices])
-        _hex = pl.col("sbtn_zone").replace_strict(SOIL_BEHAVIOR_COLORS, return_dtype=pl.String)
-        _rgb = [_hex.str.slice(_i, 2).str.to_integer(base=16) / 255 for _i in (1, 3, 5)]
-        _rd = bpl.BimDataFrame(
+
+
+        def _style(sbtn, zone):
+            _color = SOIL_BEHAVIOR_COLORS[zone]
+            return Style(sbtn, (*(int(_color[_i : _i + 2], 16) / 255 for _i in (1, 3, 5)), 1.0))
+
+
+        _meshes = [
+            SourceMesh(_v, _f, [(_style(*_row), len(_f))])
+            for _v, _f, _row in zip(vertices, faces, frame.select("sbtn", "sbtn_zone").iter_rows(), strict=True)
+        ]
+        _rd = bim.set_crs(
             frame.select(
                 "id",
                 "name",
                 **{"class": pl.col("sbtn").cast(pl.Categorical)},
                 properties=pl.struct(pl.struct(pl.all().exclude("id", "name")).alias(property_set)),
-                mesh=pl.struct(
-                    vertices=pl.Series([_v.ravel().tolist() for _v in vertices], dtype=pl.List(pl.Float64)),
-                    faces=pl.Series([_f.ravel().tolist() for _f in faces], dtype=pl.List(pl.UInt32)),
-                    styles=pl.concat_list(
-                        pl.struct(
-                            name=pl.col("sbtn"),
-                            rgba=pl.concat_list(*_rgb, pl.lit(1.0)).list.to_array(4),
-                            face_count=pl.Series([len(_f) for _f in faces], dtype=pl.UInt32),
-                        )
-                    ),
-                ).cast(bpl.MESH_DTYPE),
-                bbox=pl.struct(
-                    **{_name: pl.Series(_bounds[:, _i]) for _i, _name in enumerate(("xmin", "ymin", "zmin", "xmax", "ymax", "zmax"))}
-                ),
                 # A footprint lies at the level of a row's container, or else of the row itself
                 container=pl.lit(None, dtype=pl.String),
                 elevation=pl.lit(None, dtype=pl.Float64),
-            ),
-            crs="EPSG:7415",
+            ).hstack(mesh_frame(_meshes, unit=1.0)),
+            "EPSG:7415",
         )
         # The footprints and their place in longitude and latitude make it a GeoParquet
-        return bpl.with_geog(bpl.to_crs(bpl.simple_features(_rd), site_crs))
+        return bim.with_geog(bim.to_crs(bim.simple_features(_rd), site_crs))
 
     return (elements,)
 
@@ -323,6 +312,7 @@ def cpt_cylinders(
     CPT_RADIUS,
     CPT_SIDES,
     SAMPLE_HEIGHT,
+    bim,
     cpt_layers,
     elements,
     np,
@@ -339,7 +329,7 @@ def cpt_cylinders(
     ]
     cpts_bimdf = elements(cpt_layers, _vertices, [_faces] * len(_vertices), "CPT")
     BIMDATAFRAMES_DIR.mkdir(exist_ok=True)
-    cpts_bimdf.write_parquet(BIMDATAFRAMES_DIR / f"cpts_interpreted_{SAMPLE_HEIGHT * 100:g}cm.parquet")
+    bim.write_parquet(cpts_bimdf, BIMDATAFRAMES_DIR / f"cpts_interpreted_{SAMPLE_HEIGHT * 100:g}cm.parquet")
     cpts_bimdf
     return (cpts_bimdf,)
 
@@ -411,6 +401,7 @@ def run_cells(
 def sbtn_volumes(
     BIMDATAFRAMES_DIR,
     SBTN_LABELS,
+    bim,
     dominant,
     elements,
     grid_axes,
@@ -468,7 +459,7 @@ def sbtn_volumes(
     assert volume_statistics["sbtn_zone"].to_list() == _zones and set(_zones) <= set(SBTN_LABELS)
     volumes_bimdf = elements(volume_statistics, _vertices, _faces, "SBTn volume")
     BIMDATAFRAMES_DIR.mkdir(exist_ok=True)
-    volumes_bimdf.write_parquet(BIMDATAFRAMES_DIR / f"sbtn_volumes_{saved_runs.value['run'][0].removesuffix('.nc')}.parquet")
+    bim.write_parquet(volumes_bimdf, BIMDATAFRAMES_DIR / f"sbtn_volumes_{saved_runs.value['run'][0].removesuffix('.nc')}.parquet")
     volume_statistics
     return (volumes_bimdf,)
 
@@ -476,41 +467,32 @@ def sbtn_volumes(
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
-    ## 3 · In the GeoSpeckleViewer
+    ## 3 · In 3D
 
-    Among the buildings of PDOK's 3D BAG. Check what to show on the right, and uncheck an SBTn to see into the volumes:
-    the view then goes back to the whole model. Click an element to see its row below.
+    In kijkdoos, among the buildings of PDOK's 3D BAG. Check what to show on the right, and uncheck an SBTn to see into
+    the volumes. Click an element to see its row below.
     """)
     return
 
 
 @app.cell(hide_code=True)
-def revit_model(BIMDATAFRAMES_DIR, bpl, pl, site_crs):
+def revit_model(BIMDATAFRAMES_DIR, bim, pl, site_crs):
     # Revit's advanced sample project, architecture and structure, placed in Amsterdam Noord, in the site's CRS, and
     # its piles and pile caps
-    revit_bimdf = bpl.to_crs(
-        bpl.read_parquet(
+    revit_bimdf = bim.to_crs(
+        bim.read_parquet(
             "https://r2.eu.bedrock.engineer/bimpolars/rvt-advanced-sample/rvt-advanced-sample-combined-arch-str-bdf.parquet"
         ),
         site_crs,
     )
     foundations_bimdf = revit_bimdf.filter(pl.col("class") == "Structural Foundations")
     BIMDATAFRAMES_DIR.mkdir(exist_ok=True)
-    revit_bimdf.write_parquet(BIMDATAFRAMES_DIR / "rvt_advanced_sample_combined_arch_str.parquet")
-    return foundations_bimdf, revit_bimdf
+    bim.write_parquet(revit_bimdf, BIMDATAFRAMES_DIR / "rvt_advanced_sample_combined_arch_str.parquet")
+    return (foundations_bimdf,)
 
 
 @app.cell(hide_code=True)
-def viewer_controls(
-    SBTN_LABELS,
-    SOIL_BEHAVIOR_COLORS,
-    bim_objects,
-    cpts_bimdf,
-    foundations_bimdf,
-    mo,
-    pl,
-    volumes_bimdf,
-):
+def viewer_controls(SBTN_LABELS, SOIL_BEHAVIOR_COLORS, mo, volumes_bimdf):
     # What the viewer shows. An SBTn in the legend shows or hides its volume; the CPTs' cylinders have the same colors.
     _labels = {_zone: _label for _zone, _label in SBTN_LABELS.items() if _label in volumes_bimdf["name"].to_list()}
     show_foundations = mo.ui.checkbox(value=True, label="Revit foundations")
@@ -526,7 +508,7 @@ def viewer_controls(
         }
     )
     # Laid out here: a cell that references the checkboxes themselves runs again with each click, and the viewer's cell
-    # would then build a new viewer and fetch the 3D BAG again
+    # would then build a new viewer
     viewer_controls = mo.vstack(
         [
             mo.md("**Show**"),
@@ -538,56 +520,61 @@ def viewer_controls(
         ],
         gap=0.25,
     )
-    # Each volume, all CPTs and all foundations once as a viewer model, so that showing or hiding one only packs the models again
-    volume_models = {_label: bim_objects(volumes_bimdf.filter(pl.col("name") == _label)) for _label in _labels.values()}
-    cpt_model = bim_objects(cpts_bimdf)
-    foundation_model = bim_objects(foundations_bimdf)
     return (
-        cpt_model,
-        foundation_model,
         show_cpts,
         show_foundations,
         show_volumes,
         shown_sbtn,
         viewer_controls,
-        volume_models,
     )
 
 
 @app.cell(hide_code=True)
 def viewer(
-    GeoSpeckleViewer,
+    bim,
+    cpts_bimdf,
+    foundations_bimdf,
+    kijkdoos,
     mo,
-    pdok_3d_buildings,
     viewer_controls,
     volumes_bimdf,
 ):
-    # One viewer that keeps its 3D BAG when the checkboxes change what it shows
-    viewer_widget = GeoSpeckleViewer(tilesets=[pdok_3d_buildings(volumes_bimdf)], height=550)
-    bim_viewer = mo.ui.anywidget(viewer_widget)
+    # All elements in one viewer, which keeps its camera when the checkboxes change what it shows. Without a ground, to
+    # see what is below it. Everything lies below the buildings, so it doesn't take their place.
+    _columns = ["id", "name", "class", "mesh"]
+    bim_viewer = mo.ui.anywidget(
+        kijkdoos.Viewer(
+            bim.concat([_frame.select(_columns) for _frame in (volumes_bimdf, cpts_bimdf, foundations_bimdf)]),
+            map=False,
+            terrain=False,
+            ground_opacity=0,
+            replaces_buildings=False,
+            height=550,
+        )
+    )
     mo.hstack([bim_viewer, viewer_controls], widths=[5, 2], align="start")
-    return bim_viewer, viewer_widget
+    return (bim_viewer,)
 
 
 @app.cell(hide_code=True)
-def viewer_models(
-    cpt_model,
-    foundation_model,
-    models_gz,
+def viewer_filter(
+    bim_viewer,
+    cpts_bimdf,
+    foundations_bimdf,
+    pl,
     show_cpts,
     show_foundations,
     show_volumes,
     shown_sbtn,
-    viewer_widget,
-    volume_models,
+    volumes_bimdf,
 ):
-    # Through viewer_widget, not bim_viewer, so that this cell does not run again each time the viewer reports back
-    _models = [
-        *(_model for _label, _model in volume_models.items() if show_volumes.value and shown_sbtn.value[_label]),
-        *([cpt_model] if show_cpts.value else []),
-        *([foundation_model] if show_foundations.value else []),
+    _volumes = [_label for _label, _shown in shown_sbtn.value.items() if _shown and show_volumes.value]
+    _shown = [
+        volumes_bimdf.filter(pl.col("name").is_in(_volumes))["id"],
+        *([cpts_bimdf["id"]] if show_cpts.value else []),
+        *([foundations_bimdf["id"]] if show_foundations.value else []),
     ]
-    viewer_widget.objects_gz = models_gz(*_models) if _models else b""
+    bim_viewer.widget.filter = pl.col("id").is_in(pl.concat(_shown).implode())
     return
 
 
@@ -600,8 +587,8 @@ def viewer_selection(
     pl,
     volumes_bimdf,
 ):
-    # The elements selected in the GeoSpeckleViewer, with the statistics of what they merge
-    _selected = [_obj["applicationId"] for _obj in bim_viewer.value["selected"]]
+    # The elements selected in the viewer, with the statistics of what they merge
+    _selected = bim_viewer.selected
     _rows = [
         _frame.filter(pl.col("id").is_in(_selected)).select(
             "id", "name", "class", pl.col("properties").struct.field(_set).struct.unnest()
@@ -609,132 +596,6 @@ def viewer_selection(
         for _frame, _set in ((volumes_bimdf, "SBTn volume"), (cpts_bimdf, "CPT"), (foundations_bimdf, "object"))
     ]
     mo.vstack([_row for _row in _rows if _row.height])
-    return
-
-
-@app.cell(hide_code=True)
-def publish_intro(mo):
-    mo.md(r"""
-    ## 4 · Publish to Speckle
-
-    Each BimDataFrame as a new version of a model on a Speckle server, in the site CRS's coordinates, so that the models
-    fit together there. Choose a model for each BimDataFrame to publish; one without a model is left out.
-    Nothing is sent until **Publish** is pressed.
-
-    The notebook signs in with this machine's Speckle account for the server. Without one, paste a personal access token
-    with the scopes `profile:read`, `streams:read` and `streams:write` into the field that appears: it stays in this
-    notebook's memory and is never written to disk. Setting `SPECKLE_TOKEN` before starting the notebook fills the field.
-    """)
-    return
-
-
-@app.cell(hide_code=True)
-def speckle_server_input(DEFAULT_SERVER, mo):
-    speckle_server = mo.ui.text(value=DEFAULT_SERVER, label="Server", full_width=True)
-    speckle_server
-    return (speckle_server,)
-
-
-@app.cell(hide_code=True)
-def speckle_sign_in(EnvConfig, local_client, mo, speckle_server, token_client):
-    local_speckle = local_client(speckle_server.value)
-    # The field's validator signs in with the token and keeps the client, so the token is sent to the server once
-    speckle_signed_in = {}
-
-
-    def _sign_in(_token):
-        speckle_signed_in["client"] = token_client(_token, speckle_server.value)
-
-
-    speckle_token = mo.ui.anywidget(EnvConfig({"SPECKLE_TOKEN": _sign_in}))
-    None if local_speckle else mo.vstack(
-        [mo.md(f"No working Speckle account for `{speckle_server.value}` here: paste a token."), speckle_token]
-    )
-    return local_speckle, speckle_signed_in, speckle_token
-
-
-@app.cell(hide_code=True)
-def speckle_signed_in_as(local_speckle, mo, speckle_signed_in, speckle_token):
-    mo.stop(local_speckle is None and not speckle_token.all_valid)
-    speckle_client = local_speckle or speckle_signed_in["client"]
-    mo.md(
-        f"Signed in to `{speckle_client.url}` as **{speckle_client.account.userInfo.name}**, with "
-        + ("this machine's account." if local_speckle else "the token.")
-    )
-    return (speckle_client,)
-
-
-@app.cell(hide_code=True)
-def speckle_targets(
-    cpts_bimdf,
-    mo,
-    pl,
-    revit_bimdf,
-    speckle_client,
-    volumes_bimdf,
-):
-    # Speckle only indexes what is under an object's properties for its filters, and a property set's dotted name is
-    # its path in the object: the statistics go there, also in the viewer's panel
-    speckle_bimdfs = {
-        "SBTn volumes": volumes_bimdf.with_columns(
-            pl.col("properties").struct.rename_fields(["properties.SBTn volume"])
-        ),
-        "Interpreted CPTs": cpts_bimdf.with_columns(pl.col("properties").struct.rename_fields(["properties.CPT"])),
-        "Revit model": revit_bimdf,
-    }
-    speckle_project = mo.ui.dropdown(
-        {_project.name: _project.id for _project in speckle_client.active_user.get_projects(limit=100).items},
-        label="Project",
-    )
-    speckle_project
-    return speckle_bimdfs, speckle_project
-
-
-@app.cell(hide_code=True)
-def speckle_model_choices(
-    mo,
-    saved_runs,
-    speckle_bimdfs,
-    speckle_client,
-    speckle_project,
-):
-    mo.stop(speckle_project.value is None, mo.md("Choose a project."))
-    _models = {
-        _model.name: _model.id
-        for _model in speckle_client.model.get_models(speckle_project.value, models_limit=100).items
-    }
-    speckle_models = mo.ui.dictionary({_label: mo.ui.dropdown(_models, label=_label) for _label in speckle_bimdfs})
-    speckle_message = mo.ui.text(
-        value=f"SBTn of {saved_runs.value['run'][0]}", label="Message for the SBTn volumes and CPTs", full_width=True
-    )
-    publish_button = mo.ui.run_button(label="Publish")
-    mo.vstack([*(speckle_models[_label] for _label in speckle_bimdfs), speckle_message, publish_button])
-    return publish_button, speckle_message, speckle_models
-
-
-@app.cell(hide_code=True)
-def publish(
-    mo,
-    publish_button,
-    send,
-    speckle_bimdfs,
-    speckle_client,
-    speckle_message,
-    speckle_models,
-    speckle_project,
-):
-    mo.stop(not publish_button.value, mo.md("Choose the models to publish to and press **Publish**."))
-    _chosen = {_label: _model for _label, _model in speckle_models.value.items() if _model}
-    mo.stop(not _chosen, mo.md("Choose at least one model."))
-    _project = speckle_project.value
-    _messages = {"Revit model": "Revit's advanced sample project, placed in Amsterdam Noord"}
-    _published = []
-    for _label, _model in mo.status.progress_bar(list(_chosen.items()), title="Publishing"):
-        _version = send(speckle_client, speckle_bimdfs[_label], _project, _model, message=_messages.get(_label, speckle_message.value), name=_label)
-        _published.append(
-            f"- {_label}: [version `{_version}`]({speckle_client.url}/projects/{_project}/models/{_model}@{_version})"
-        )
-    mo.md("\n".join(_published))
     return
 
 

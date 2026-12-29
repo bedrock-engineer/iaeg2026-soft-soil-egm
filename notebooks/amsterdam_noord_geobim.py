@@ -3,24 +3,21 @@
 # dependencies = [
 #     "altair==6.3.0",
 #     "anywidget==0.11.0",
-#     "bimpolars[speckle]",
+#     "bimpolars>=0.2",
 #     "folium==0.20.0",
 #     "geopandas==1.2.0",
+#     "kijkdoos>=0.2",
 #     "mapclassify==2.11.0",
 #     "marimo",
 #     "matplotlib==3.11.2",
 #     "numpy==2.5.4",
 #     "obstore>=0.11.1",
-#     "polars==2.1.0",
+#     "polars>=2.2",
+#     "pyarrow",
 #     "pyproj==3.8.0",
-#     "specklewidgets",
 #     "traitlets==5.16.1",
 #     "zarr>=3",
 # ]
-#
-# [tool.uv.sources]
-# bimpolars = { git = "https://github.com/bedrock-engineer/bimpolars" }
-# specklewidgets = { git = "https://github.com/bedrock-engineer/specklestuff" }
 # ///
 
 import marimo
@@ -37,8 +34,9 @@ def _():
 
     import altair as alt
     import anywidget
-    import bimpolars as bpl
+    import bimpolars as bim
     import geopandas as gpd
+    import kijkdoos
     import marimo as mo
     import numpy as np
     import polars as pl
@@ -46,30 +44,23 @@ def _():
     import traitlets
     import zarr
     from obstore.store import HTTPStore
-    from specklewidgets import GeoSpeckleViewer, models_gz
-    from specklewidgets.bim import bim_objects
-    from specklewidgets.geo import osm_ground_map, pdok_3d_buildings
 
     from cpt_robertson_classification import SOIL_BEHAVIOR_COLORS, robertson
 
     # RD New + NAP to WGS 84 follows RDNAPTRANS2018 only with the NSGI grids, which PROJ fetches
     pyproj.network.set_network_enabled(True)
     return (
-        GeoSpeckleViewer,
         HTTPStore,
         Path,
         SOIL_BEHAVIOR_COLORS,
         alt,
         anywidget,
-        bim_objects,
-        bpl,
+        bim,
         gpd,
         json,
+        kijkdoos,
         mo,
-        models_gz,
         np,
-        osm_ground_map,
-        pdok_3d_buildings,
         pl,
         robertson,
         traitlets,
@@ -84,9 +75,9 @@ def _(mo):
     # Amsterdam Noord GeoBIM
 
     Revit's advanced sample project placed on a plot at Overhoeks, Amsterdam Noord: the
-    architecture and structure models combined into one BimDataFrame, as
-    `speckle/rvt_advanced_sample_project_to_r2.py` pushed it to R2, among OpenStreetMap and the
-    3D BAG. With it, the interpreted CPTs and SBTn volumes of the 10 m / 25 cm run, as
+    architecture and structure models combined into one BIM DataFrame, as
+    `speckle/rvt_advanced_sample_project_to_r2.py` pushed it to R2, on PDOK's map among
+    the 3D BAG. With it, the interpreted CPTs and SBTn volumes of the 10 m / 25 cm run, as
     `sync_r2.py` pushed them to R2 from `06_bimdataframes.py`, without the SBTn zones 1, 8 and 9,
     which hardly occur.
     """)
@@ -94,9 +85,9 @@ def _(mo):
 
 
 @app.cell(hide_code=True)
-def _(bpl):
+def _(bim):
     # Architecture and structural models of the "Revit advanced sample project" combined, and georeferenced in Amsterdam Noord on Cloudflare R2:
-    combined_arch_str_bimdf = bpl.read_parquet(
+    combined_arch_str_bimdf = bim.read_parquet(
         "https://r2.eu.bedrock.engineer/bimpolars/rvt-advanced-sample/rvt-advanced-sample-combined-arch-str-bdf.parquet"
     )
     # combined_arch_str_bimdf
@@ -112,26 +103,26 @@ def _():
 
 
 @app.cell(hide_code=True)
-def _(SBTN_LEFT_OUT, bpl, combined_arch_str_bimdf, pl):
+def _(SBTN_LEFT_OUT, bim, combined_arch_str_bimdf, pl):
     # The interpreted CPTs on Cloudflare R2, at the run's 25 cm: a cylinder per layer of the same SBTn, in the building's CRS
-    cpts_interpreted_bimdf = bpl.to_crs(
-        bpl.read_parquet(
+    cpts_interpreted_bimdf = bim.to_crs(
+        bim.read_parquet(
             "https://r2.eu.bedrock.engineer/nl-amsterdam-noord/cpts_interpreted_25cm.parquet"
         ).filter(~pl.col("class").cast(pl.String).is_in(SBTN_LEFT_OUT)),
-        combined_arch_str_bimdf.crs,
+        bim.bim_crs(combined_arch_str_bimdf),
     )
     # cpts_interpreted_bimdf
     return (cpts_interpreted_bimdf,)
 
 
 @app.cell(hide_code=True)
-def _(SBTN_LEFT_OUT, bpl, combined_arch_str_bimdf, pl):
+def _(SBTN_LEFT_OUT, bim, combined_arch_str_bimdf, pl):
     # The SBTn volumes of the 10 m / 25 cm run on Cloudflare R2: one per most likely SBTn, the outer surface of its cells, in the building's CRS
-    sbtn_volumes_bimdf = bpl.to_crs(
-        bpl.read_parquet(
+    sbtn_volumes_bimdf = bim.to_crs(
+        bim.read_parquet(
             "https://r2.eu.bedrock.engineer/nl-amsterdam-noord/sbtn_volumes_25cm.parquet"
         ).filter(~pl.col("class").cast(pl.String).is_in(SBTN_LEFT_OUT)),
-        combined_arch_str_bimdf.crs,
+        bim.bim_crs(combined_arch_str_bimdf),
     )
     # sbtn_volumes_bimdf
     return (sbtn_volumes_bimdf,)
@@ -140,14 +131,10 @@ def _(SBTN_LEFT_OUT, bpl, combined_arch_str_bimdf, pl):
 @app.cell(hide_code=True)
 def _(combined_arch_str_bimdf, gpd):
     # The elements' footprints in plan, in longitude and latitude without heights
-    combined_arch_str_geodf = gpd.GeoDataFrame(
-        combined_arch_str_bimdf.select(
-            "model_name", "class", "name", "id"
-        ).to_pandas(),
-        geometry=gpd.GeoSeries.from_wkb(
-            combined_arch_str_bimdf["geog"].to_numpy(), crs="OGC:CRS84"
-        ).force_2d(),
+    combined_arch_str_geodf = gpd.GeoDataFrame.from_arrow(
+        combined_arch_str_bimdf.select("model_name", "class", "name", "id", "geog")
     )
+    combined_arch_str_geodf["geog"] = combined_arch_str_geodf.force_2d().set_crs("OGC:CRS84", allow_override=True)
     # The whole model's footprint: the largest part of the union of the element footprints, without the
     # slivers of arch's line-like Generic Models
     combined_arch_str_outline = gpd.GeoDataFrame(
@@ -164,16 +151,9 @@ def _(combined_arch_str_bimdf, gpd):
 
 
 @app.cell
-def _(
-    bim_objects,
-    combined_arch_str_bimdf,
-    cpts_interpreted_bimdf,
-    mo,
-    pl,
-    sbtn_volumes_bimdf,
-):
+def _(SOIL_BEHAVIOR_COLORS, mo, pl, sbtn_volumes_bimdf):
     # What the viewer shows. An SBTn in the legend shows or hides its volume; the CPTs' cylinders have the same colors.
-    _colors = sbtn_volumes_bimdf["mesh"].struct.field("styles").list.first().struct.field("rgba").to_list()
+    _zones = sbtn_volumes_bimdf.select("name", pl.col("properties").struct.field("SBTn volume").struct.field("sbtn_zone"))
     show_architecture = mo.ui.checkbox(value=False, label="Architecture")
     show_structure = mo.ui.checkbox(value=True, label="Structure")
     show_cpts = mo.ui.checkbox(value=True, label="Interpreted CPTs")
@@ -184,13 +164,13 @@ def _(
         {
             _label: mo.ui.checkbox(
                 value=True,
-                label=f'<span style="display: inline-flex; gap: 6px;"><span style="flex: none; width: 12px; height: 12px; margin-top: 4px; background: rgb({_rgba[0] * 255:.0f} {_rgba[1] * 255:.0f} {_rgba[2] * 255:.0f}); border: 1px solid #bbb;"></span>{_label}</span>',
+                label=f'<span style="display: inline-flex; gap: 6px;"><span style="flex: none; width: 12px; height: 12px; margin-top: 4px; background: {SOIL_BEHAVIOR_COLORS[_zone]}; border: 1px solid #bbb;"></span>{_label}</span>',
             )
-            for _label, _rgba in zip(sbtn_volumes_bimdf["name"], _colors)
+            for _label, _zone in _zones.iter_rows()
         }
     )
     # Laid out here: a cell that references the checkboxes themselves runs again with each click, and the viewer's cell
-    # would then build a new viewer and fetch the 3D BAG again
+    # would then build a new viewer
     viewer_controls = mo.vstack(
         [
             mo.md("**3D Geospatial Context**"),
@@ -206,14 +186,7 @@ def _(
         ],
         gap=0.25,
     )
-    # Each volume, the CPTs and both building models once as a viewer model, so that showing or hiding one only packs the models again
-    volume_models = {_label: bim_objects(sbtn_volumes_bimdf.filter(pl.col("name") == _label)) for _label in sbtn_volumes_bimdf["name"]}
-    cpt_model = bim_objects(cpts_interpreted_bimdf)
-    architecture_model = bim_objects(combined_arch_str_bimdf.filter(pl.col("model_name") == "rvt-advanced-sample-arch"))
-    structure_model = bim_objects(combined_arch_str_bimdf.filter(pl.col("model_name") == "rvt-advanced-sample-str"))
     return (
-        architecture_model,
-        cpt_model,
         show_architecture,
         show_buildings,
         show_cpts,
@@ -221,29 +194,33 @@ def _(
         show_structure,
         show_volumes,
         shown_sbtn,
-        structure_model,
         viewer_controls,
-        volume_models,
     )
 
 
 @app.cell(hide_code=True)
 def _(
-    GeoSpeckleViewer,
+    bim,
+    combined_arch_str_bimdf,
+    cpts_interpreted_bimdf,
+    kijkdoos,
     mo,
-    osm_ground_map,
-    pdok_3d_buildings,
+    pl,
     sbtn_volumes_bimdf,
     viewer_controls,
 ):
-    # OpenStreetMap and the 3D BAG's buildings around the volumes, which reach further than the building. One viewer
-    # that keeps them when the checkboxes change what it shows.
-    ground_map = osm_ground_map(sbtn_volumes_bimdf)
-    buildings_tileset = pdok_3d_buildings(sbtn_volumes_bimdf)
-    viewer_widget = GeoSpeckleViewer(height=550)
-    geobim_viewer = mo.ui.anywidget(viewer_widget)
+    # All elements in one viewer, which keeps its camera when the checkboxes change what it shows. The building takes the
+    # place of what the 3D BAG has there, but the soil below the neighborhood doesn't.
+    _columns = ["id", "name", "class", "mesh"]
+    geobim_viewer = mo.ui.anywidget(
+        kijkdoos.Viewer(
+            bim.concat([_frame.select(_columns) for _frame in (combined_arch_str_bimdf, cpts_interpreted_bimdf, sbtn_volumes_bimdf)]),
+            replaces_buildings=pl.col("id").is_in(combined_arch_str_bimdf["id"].implode()),
+            height=550,
+        )
+    )
     mo.hstack([geobim_viewer, viewer_controls], widths=[5, 2], align="start")
-    return buildings_tileset, geobim_viewer, ground_map, viewer_widget
+    return (geobim_viewer,)
 
 
 @app.cell(hide_code=True)
@@ -695,48 +672,50 @@ def _(cross_sections, get_selected_cpt, set_selected_cpt):
 
 
 @app.cell(hide_code=True)
-def _(buildings_tileset, ground_map, show_buildings, show_map, viewer_widget):
-    # Apart from the models, so that showing or hiding these does not pack the models again
-    viewer_widget.ground_map = dict(ground_map) if show_map.value else {}
-    viewer_widget.tilesets = [dict(buildings_tileset)] if show_buildings.value else []
+def _(geobim_viewer, show_buildings, show_map):
+    # The map is half see-through, to keep the soil below it in sight
+    geobim_viewer.widget.ground_opacity = 0.5 if show_map.value else 0
+    geobim_viewer.widget.buildings = show_buildings.value
     return
 
 
 @app.cell(hide_code=True)
 def _(
-    architecture_model,
-    cpt_model,
-    models_gz,
+    combined_arch_str_bimdf,
+    cpts_interpreted_bimdf,
+    geobim_viewer,
+    pl,
+    sbtn_volumes_bimdf,
     show_architecture,
     show_cpts,
     show_structure,
     show_volumes,
     shown_sbtn,
-    structure_model,
-    viewer_widget,
-    volume_models,
 ):
-    # Through viewer_widget, not geobim_viewer, so that this cell does not run again each time the viewer reports back
+    _volumes = [_label for _label, _shown in shown_sbtn.value.items() if _shown and show_volumes.value]
     _models = [
-        *(_model for _label, _model in volume_models.items() if show_volumes.value and shown_sbtn.value[_label]),
-        *([cpt_model] if show_cpts.value else []),
-        *([architecture_model] if show_architecture.value else []),
-        *([structure_model] if show_structure.value else []),
+        *(["rvt-advanced-sample-arch"] if show_architecture.value else []),
+        *(["rvt-advanced-sample-str"] if show_structure.value else []),
     ]
-    viewer_widget.objects_gz = models_gz(*_models) if _models else b""
+    _shown = [
+        sbtn_volumes_bimdf.filter(pl.col("name").is_in(_volumes))["id"],
+        *([cpts_interpreted_bimdf["id"]] if show_cpts.value else []),
+        combined_arch_str_bimdf.filter(pl.col("model_name").cast(pl.String).is_in(_models))["id"],
+    ]
+    geobim_viewer.widget.filter = pl.col("id").is_in(pl.concat(_shown).implode())
     return
 
 
 @app.cell(hide_code=True)
 def _(combined_arch_str_geodf, combined_arch_str_outline, selected_elements):
-    # The model's footprint on a web map, with the elements selected in the GeoSpeckleViewer in red.
+    # The model's footprint on a web map, with the elements selected in the 3D viewer in red.
     # The footprint is the background, without a tooltip; its legend also names the selection.
     _selected = combined_arch_str_geodf[
         combined_arch_str_geodf["id"].isin(selected_elements["id"])
     ]
     _categories = [
         *combined_arch_str_outline["layer"],
-        *(["Selected in the GeoSpeckleViewer"] if len(_selected) else []),
+        *(["Selected in 3D"] if len(_selected) else []),
     ]
     _map = combined_arch_str_outline.explore(
         column="layer",
@@ -752,18 +731,16 @@ def _(combined_arch_str_geodf, combined_arch_str_outline, selected_elements):
 
 @app.cell(hide_code=True)
 def _(combined_arch_str_bimdf, geobim_viewer, pl):
-    # The elements selected in the GeoSpeckleViewer
-    selected_elements = combined_arch_str_bimdf.filter(
-        pl.col("id").is_in([_obj["applicationId"] for _obj in geobim_viewer.value["selected"]])
-    )
+    # The elements selected in the 3D viewer
+    selected_elements = combined_arch_str_bimdf.filter(pl.col("id").is_in(geobim_viewer.selected))
     selected_elements
     return (selected_elements,)
 
 
 @app.cell(hide_code=True)
 def _(cpts_interpreted_bimdf, geobim_viewer, mo, pl, sbtn_volumes_bimdf):
-    # The CPT layers and SBTn volumes selected in the GeoSpeckleViewer, with the statistics of what they merge
-    _selected = [_obj["applicationId"] for _obj in geobim_viewer.value["selected"]]
+    # The CPT layers and SBTn volumes selected in the 3D viewer, with the statistics of what they merge
+    _selected = geobim_viewer.selected
     _rows = [
         _frame.filter(pl.col("id").is_in(_selected)).select(
             "id", "name", "class", pl.col("properties").struct.field(_set).struct.unnest()
