@@ -1,10 +1,11 @@
 # /// script
 # requires-python = ">=3.12"
 # dependencies = [
-#     "bimpolars",
+#     "bimpolars>=0.2",
 #     "bromodels==0.0.1",
 #     "folium==0.20.0",
 #     "geopandas==1.2.0",
+#     "kijkdoos>=0.2",
 #     "marimo",
 #     "netcdf4",
 #     "numpy>=2",
@@ -12,13 +13,8 @@
 #     "pyarrow",
 #     "pyproj==3.8.0",
 #     "shapely==2.2.0",
-#     "specklewidgets",
 #     "xarray",
 # ]
-#
-# [tool.uv.sources]
-# bimpolars = { git = "https://github.com/bedrock-engineer/bimpolars" }
-# specklewidgets = { git = "https://github.com/bedrock-engineer/specklestuff" }
 # ///
 
 import marimo
@@ -45,36 +41,38 @@ def _():
     from pathlib import Path
     from urllib.request import Request, urlopen
 
-    import bimpolars as bpl
+    import bimpolars as bim
     import bromodels
     import folium
     import geopandas as gpd
+    import kijkdoos
     import marimo as mo
     import numpy as np
     import polars as pl
     import pyproj
     import shapely
     import xarray as xr
-    from specklewidgets import GeoSpeckleViewer
-    from specklewidgets.geo import osm_ground_map, pdok_3d_buildings
+    from bimpolars.mesh import SourceMesh, Style, mesh_frame
 
     # RD New + NAP to WGS 84 follows RDNAPTRANS2018 only with the NSGI grids, which PROJ fetches
     pyproj.network.set_network_enabled(True)
     return (
         ET,
-        GeoSpeckleViewer,
         Path,
         Request,
-        bpl,
+        SourceMesh,
+        Style,
+        bim,
         bromodels,
         date,
         folium,
         gpd,
         io,
         json,
+        kijkdoos,
+        mesh_frame,
         mo,
         np,
-        pdok_3d_buildings,
         pl,
         shapely,
         urlopen,
@@ -388,9 +386,9 @@ def download(
 @app.cell(hide_code=True)
 def _(mo):
     mo.md(r"""
-    ## GeoTOP as a BimDataFrame
+    ## GeoTOP as a BIM DataFrame
 
-    The downloaded voxels in a bimpolars BimDataFrame, one row per voxel: a box mesh in GeoTOP's
+    The downloaded voxels in a bimpolars BIM DataFrame, one row per voxel: a box mesh in GeoTOP's
     lithology color, the stratigraphic unit as `class`, and the voxel's GeoTOP values in the property
     set `GeoTOP`. It is written to `data/geotop_bimdf.parquet` for the next notebooks, and rebuilt
     whenever a download replaces `data/geotop.nc`.
@@ -518,57 +516,56 @@ def voxel_size():
 
 
 @app.cell(hide_code=True)
-def geotop_boxes(VOXEL_SIZE, bpl, geotop_df, pl):
-    # The 12 triangles of a box whose corners 0-3 are at the bottom and 4-7 at the top, each
-    # counterclockwise from the south-west, wound outwards
-    _BOX_FACES = [0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4, 1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7]
-    _dx, _dy, _dz = VOXEL_SIZE
-    _x0, _x1 = pl.col("x"), pl.col("x") + _dx
-    _y0, _y1 = pl.col("y"), pl.col("y") + _dy
-    _z0, _z1 = pl.col("z") - _dz / 2, pl.col("z") + _dz / 2
-    _rgb = [pl.col("lithok_hex").str.slice(_i, 2).str.to_integer(base=16) / 255 for _i in (1, 3, 5)]
+def geotop_boxes(
+    SourceMesh,
+    Style,
+    VOXEL_SIZE,
+    bim,
+    geotop_df,
+    mesh_frame,
+    np,
+    pl,
+):
+    # The corners of a box, 0-3 at the bottom and 4-7 at the top, each counterclockwise from the south-west,
+    # and its 12 triangles, wound outwards
+    _box = np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0], [0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]]) * VOXEL_SIZE
+    _box_faces = np.array(
+        [[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]]
+    )
 
-    geotop_rd = bpl.BimDataFrame(
+
+    def _voxel(x, y, z, soil, color):
+        """The box of a voxel in RD New + NAP, in its lithology class's color"""
+        _rgb = [int(color[_i : _i + 2], 16) / 255 for _i in (1, 3, 5)]
+        return SourceMesh(_box + [x, y, z - VOXEL_SIZE[2] / 2], _box_faces, [(Style(soil, (*_rgb, 1.0)), len(_box_faces))])
+
+
+    geotop_rd = bim.set_crs(
         geotop_df.select(
             id=pl.format("geotop {} {} {}", pl.col("x").cast(pl.Int64), pl.col("y").cast(pl.Int64), "z"),
             name=pl.format("{}, {}", "stratigraphic_unit", "grondsoort"),
             **{"class": pl.col("stratigraphic_unit").cast(pl.Categorical)},
             properties=pl.struct(pl.struct(pl.all().exclude("strat_hex", "lithok_hex")).alias("GeoTOP")),
-            mesh=pl.struct(
-                vertices=pl.concat_list(
-                    _x0, _y0, _z0, _x1, _y0, _z0, _x1, _y1, _z0, _x0, _y1, _z0,
-                    _x0, _y0, _z1, _x1, _y0, _z1, _x1, _y1, _z1, _x0, _y1, _z1,
-                ),
-                faces=pl.lit(_BOX_FACES, dtype=pl.List(pl.UInt32)),
-                styles=pl.concat_list(
-                    pl.struct(
-                        name=pl.col("grondsoort"),
-                        rgba=pl.concat_list(*_rgb, pl.lit(1.0)).list.to_array(4),
-                        face_count=pl.lit(len(_BOX_FACES) // 3, dtype=pl.UInt32),
-                    )
-                ),
-            ).cast(bpl.MESH_DTYPE),
-            bbox=pl.struct(xmin=_x0, ymin=_y0, zmin=_z0, xmax=_x1, ymax=_y1, zmax=_z1),
+        ).hstack(
+            mesh_frame([_voxel(*_row) for _row in geotop_df.select("x", "y", "z", "grondsoort", "lithok_hex").iter_rows()], unit=1.0)
         ),
-        crs="EPSG:7415",
+        "EPSG:7415",
     )
     geotop_rd
     return (geotop_rd,)
 
 
 @app.cell(hide_code=True)
-def geotop_bimdf(DATA_DIR, bpl, geotop_rd):
-    # The site origin: the plan center of the GeoTOP columns at NAP 0 m, with the axes along RD's.
-    # GeoSpeckleViewer draws a model near its CRS's origin.
-    _bbox = geotop_rd["bbox"].struct.unnest()
+def geotop_bimdf(DATA_DIR, VOXEL_SIZE, bim, geotop_df, geotop_rd):
+    # The site origin: the plan center of the GeoTOP columns at NAP 0 m, with the axes along RD's
     site_origin = (
-        (_bbox["xmin"].min() + _bbox["xmax"].max()) / 2,
-        (_bbox["ymin"].min() + _bbox["ymax"].max()) / 2,
+        (geotop_df["x"].min() + geotop_df["x"].max() + VOXEL_SIZE[0]) / 2,
+        (geotop_df["y"].min() + geotop_df["y"].max() + VOXEL_SIZE[1]) / 2,
         0.0,
     )
-    site_crs = bpl.georeferenced_bim_crs("EPSG:7415", *site_origin, 0.0, unit=geotop_rd, name="GeoTOP")
-    geotop_bimdf = bpl.to_crs(geotop_rd, site_crs)
-    geotop_bimdf.write_parquet(DATA_DIR / "geotop_bimdf.parquet")
+    site_crs = bim.georeferenced_bim_crs("EPSG:7415", *site_origin, 0.0, unit=geotop_rd, name="GeoTOP")
+    geotop_bimdf = bim.to_crs(geotop_rd, site_crs)
+    bim.write_parquet(geotop_bimdf, DATA_DIR / "geotop_bimdf.parquet")
     geotop_bimdf
     return (geotop_bimdf,)
 
@@ -576,9 +573,10 @@ def geotop_bimdf(DATA_DIR, bpl, geotop_rd):
 @app.cell(hide_code=True)
 def viewer_intro(mo):
     mo.md(r"""
-    ### GeoTOP in the GeoSpeckleViewer
+    ### GeoTOP in 3D
 
-    The voxels among the buildings of PDOK's 3D BAG. Click a voxel to see its row below.
+    The voxels in kijkdoos, among the buildings of PDOK's 3D BAG.
+    Click a voxel to see its row below.
     """)
     return
 
@@ -596,27 +594,26 @@ def viewer_color(mo):
 
 
 @app.cell(hide_code=True)
-def viewer(GeoSpeckleViewer, color_by, geotop_bimdf, mo, pdok_3d_buildings):
+def viewer(geotop_bimdf, kijkdoos, mo):
+    # Without a ground, to see what is below it. The voxels lie below the buildings, so they don't take their place.
     geotop_viewer = mo.ui.anywidget(
-        GeoSpeckleViewer(
-            geotop_bimdf,
-            color=color_by.value,
-            # ground_map=osm_ground_map(geotop_bimdf),
-            tilesets=[pdok_3d_buildings(geotop_bimdf)],
-            height=550,
-        )
+        kijkdoos.Viewer(geotop_bimdf, map=False, terrain=False, ground_opacity=0, replaces_buildings=False, height=550)
     )
     geotop_viewer
     return (geotop_viewer,)
 
 
 @app.cell(hide_code=True)
-def viewer_selection(geotop_bimdf, geotop_viewer, pl):
-    # The voxels selected in the GeoSpeckleViewer
-    selected_voxels = geotop_bimdf.filter(
-        pl.col("id").is_in([_obj["applicationId"] for _obj in geotop_viewer.value["selected"]])
-    )
-    selected_voxels.select("id", "name", "class", pl.col("properties").struct.field("GeoTOP").struct.unnest())
+def viewer_colors(color_by, geotop_viewer):
+    # Apart from the viewer, so that it keeps its camera
+    geotop_viewer.widget.color_by = color_by.value
+    return
+
+
+@app.cell(hide_code=True)
+def viewer_selection(geotop_viewer, pl):
+    # The voxels selected in the viewer
+    geotop_viewer.selection.select("id", "name", "class", pl.col("properties").struct.field("GeoTOP").struct.unnest())
     return
 
 

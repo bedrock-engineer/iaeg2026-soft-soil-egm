@@ -3,20 +3,16 @@
 # dependencies = [
 #     "altair",
 #     "anywidget==0.11.0",
-#     "bimpolars",
+#     "bimpolars>=0.2",
 #     "bromodels==0.0.1",
+#     "kijkdoos>=0.2",
 #     "marimo>=0.25.2",
 #     "numpy",
-#     "polars==2.1.0",
+#     "polars>=2.2",
 #     "pyarrow",
 #     "pyproj==3.8.0",
-#     "specklewidgets",
 #     "traitlets==5.16.1",
 # ]
-#
-# [tool.uv.sources]
-# bimpolars = { git = "https://github.com/bedrock-engineer/bimpolars" }
-# specklewidgets = { git = "https://github.com/bedrock-engineer/specklestuff" }
 # ///
 
 import marimo
@@ -34,7 +30,7 @@ def _(mo):
     conditioning CPT data. Choose how to group the voxels and see, for each domain, how much of the
     model it fills, how many CPTs condition it and whether its CPT data differ from its neighbors'.
 
-    Reads the BimDataFrame of GeoTOP voxels and the CPT table that `01_get_data.py` writes into
+    Reads the BIM DataFrame of GeoTOP voxels and the CPT table that `01_get_data.py` writes into
     `data/`.
     """)
     return
@@ -48,36 +44,34 @@ def _():
 
     import altair as alt
     import anywidget
-    import bimpolars as bpl
+    import bimpolars as bim
     import bromodels
+    import kijkdoos
     import marimo as mo
     import numpy as np
     import polars as pl
     import pyproj
     import traitlets
-    from specklewidgets import GeoSpeckleViewer
-    from specklewidgets.bim import bim_objects
-    from specklewidgets.geo import pdok_3d_buildings
-    from specklewidgets.models import models_gz
+    from bimpolars.mesh import SourceMesh, Style, mesh_frame
 
     # RD New + NAP to WGS 84 follows RDNAPTRANS2018 only with the NSGI grids, which PROJ fetches
     pyproj.network.set_network_enabled(True)
     # The charts take thousands of CPT samples
     alt.data_transformers.disable_max_rows()
     return (
-        GeoSpeckleViewer,
         Path,
+        SourceMesh,
+        Style,
         alt,
         anywidget,
-        bim_objects,
-        bpl,
+        bim,
         bromodels,
         datetime,
         json,
+        kijkdoos,
+        mesh_frame,
         mo,
-        models_gz,
         np,
-        pdok_3d_buildings,
         pl,
         traitlets,
     )
@@ -107,12 +101,12 @@ def inputs(Path, mo):
 
 
 @app.cell(hide_code=True)
-def read_inputs(Path, bpl, cpts_parquet, geotop_parquet, mo, pl):
+def read_inputs(Path, bim, cpts_parquet, geotop_parquet, mo, pl):
     mo.stop(
         not (Path(geotop_parquet).exists() and Path(cpts_parquet).exists()),
         mo.md("Run `01_get_data.py` and download the data first."),
     )
-    geotop_bimdf = bpl.read_parquet(Path(geotop_parquet))
+    geotop_bimdf = bim.read_parquet(Path(geotop_parquet))
     cpts = pl.read_parquet(Path(cpts_parquet))
     # The voxels' GeoTOP values as columns: x and y are the south-west corner of the 100 m column, z the
     # center of the 0.5 m voxel, in RD New + NAP
@@ -607,59 +601,65 @@ def cross_sections(
 
 
 @app.cell(hide_code=True)
-def domain_viewer(GeoSpeckleViewer, geotop_bimdf, mo, pdok_3d_buildings):
-    # Made once, so it keeps its camera and its WebGL context; domain_viewer_objects fills it
-    speckle_view = GeoSpeckleViewer(tilesets=[pdok_3d_buildings(geotop_bimdf)], height=525)
-    domain_viewer = mo.ui.anywidget(speckle_view)
+def domain_viewer(bim, cpt_sticks, geotop_bimdf, kijkdoos, mo):
+    # Made once, so it keeps its camera; domain_viewer_colors sets what it shows. Without a ground, to see what is
+    # below it. The voxels and CPTs lie below the buildings, so they don't take their place.
+    _columns = ["id", "name", "class", "mesh"]
+    domain_viewer = mo.ui.anywidget(
+        kijkdoos.Viewer(
+            bim.concat([geotop_bimdf.select(_columns), cpt_sticks.select(_columns)]),
+            map=False,
+            terrain=False,
+            ground_opacity=0,
+            replaces_buildings=False,
+            height=525,
+        )
+    )
     cut_sections = mo.ui.switch(value=True, label="Leave out the voxels the cross-sections run through")
     mo.vstack([cut_sections, domain_viewer])
-    return cut_sections, domain_viewer, speckle_view
+    return cut_sections, domain_viewer
 
 
 @app.cell(hide_code=True)
-def domain_viewer_objects(
+def domain_viewer_colors(
     DOMAIN_COLORS,
     LITH_COLORS,
     STRAT_COLORS,
-    bim_objects,
-    bpl,
-    cpt_sticks,
     cross_sections,
     cut_sections,
-    models_gz,
+    domain_viewer,
     pl,
-    speckle_view,
-    styled_bimdf,
-    voxel_bimdf,
+    voxel_domains,
 ):
-    # The voxels into the 3D viewer, colored like the cross-sections: by simulation domain (the simulated
+    # The voxels in the 3D viewer, colored like the cross-sections: by simulation domain (the simulated
     # voxels only), stratigraphic unit or lithology class. With cut_sections on, without the voxels in
-    # the cross-sections' row and column of columns.
-    _color_by = cross_sections.value["color_by"]
-    if _color_by == "unit":
-        _voxels = styled_bimdf(voxel_bimdf, "stratigraphic_unit", pl.col("stratigraphic_unit").replace_strict(STRAT_COLORS))
-    elif _color_by == "lithology":
-        _voxels = styled_bimdf(voxel_bimdf, "grondsoort", pl.col("lithoklasse").replace_strict(LITH_COLORS))
-    else:
-        _voxels = styled_bimdf(
-            voxel_bimdf.filter(pl.col("domain").is_not_null()), "domain", pl.col("domain").replace_strict(DOMAIN_COLORS)
-        )
+    # the cross-sections' row and column of columns. The CPTs keep their own color.
+    _title, _value, _colors = {
+        "unit": ("Stratigraphic unit", pl.col("stratigraphic_unit"), STRAT_COLORS),
+        "lithology": (
+            "Lithology class",
+            pl.col("grondsoort"),
+            dict(voxel_domains.select("grondsoort", pl.col("lithoklasse").replace_strict(LITH_COLORS)).unique().iter_rows()),
+        ),
+    }.get(cross_sections.value["color_by"], ("Simulation domain", pl.col("domain"), DOMAIN_COLORS))
+    _voxels = voxel_domains.select("id", "x", "y", value=_value).drop_nulls()
     if cut_sections.value:
-        _geotop = pl.col("properties").struct.field("GeoTOP")
-        _voxels = _voxels.filter(
-            (_geotop.struct.field("x") != cross_sections.value["x"]) & (_geotop.struct.field("y") != cross_sections.value["y"])
-        )
-    viewer_bimdf = bpl.concat([_voxels, cpt_sticks], how="diagonal_relaxed")
-    speckle_view.objects_gz = models_gz(bim_objects(viewer_bimdf))
-    return (viewer_bimdf,)
+        _voxels = _voxels.filter((pl.col("x") != cross_sections.value["x"]) & (pl.col("y") != cross_sections.value["y"]))
+    _id = pl.col("id")
+    domain_viewer.widget.filter = (pl.col("class") == "CPT") | _id.is_in(_voxels["id"].implode())
+    domain_viewer.widget.colors = _colors
+    domain_viewer.widget.color_by = _id.replace_strict(
+        _voxels["id"], _voxels["value"], default=None, return_dtype=pl.String
+    ).alias(_title)
+    return
 
 
 @app.cell(hide_code=True)
-def viewer_selection(domain_viewer, pl, viewer_bimdf):
-    # The voxels and CPTs selected in the GeoSpeckleViewer
-    viewer_bimdf.filter(
-        pl.col("id").is_in([_obj["applicationId"] for _obj in domain_viewer.value["selected"]])
-    ).select("id", "class", "name", "domain", "stratigraphic_unit", "grondsoort")
+def viewer_selection(domain_viewer, pl, voxel_domains):
+    # The voxels and CPTs selected in the viewer
+    domain_viewer.selection.select("id", pl.col("class").cast(pl.String), "name").join(
+        voxel_domains.select("id", "domain", "stratigraphic_unit", "grondsoort"), on="id", how="left"
+    )
     return
 
 
@@ -674,60 +674,28 @@ def cross_sections_domains(DOMAIN_COLORS, section_view, voxel_domains):
 
 
 @app.cell(hide_code=True)
-def voxel_bimdf(bpl, cpts, geotop_bimdf, pl, voxel_domains):
-    def styled_bimdf(bimdf, name, color):
-        """The elements with the column name as their class, each mesh in one color: color, an
-        expression of "#rrggbb" strings"""
-        _rgba = pl.concat_list(
-            [color.str.slice(_i, 2).str.to_integer(base=16) / 255 for _i in (1, 3, 5)] + [pl.lit(1.0)]
-        ).list.to_array(4)
-        return bimdf.with_columns(
-            pl.col(name).cast(pl.String).cast(pl.Categorical).alias("class"),
-            mesh=pl.struct(
-                vertices=pl.col("mesh").struct.field("vertices"),
-                faces=pl.col("mesh").struct.field("faces"),
-                styles=pl.concat_list(pl.struct(name=pl.col(name), rgba=_rgba, face_count=pl.lit(12, dtype=pl.UInt32))),
-            ).cast(bpl.MESH_DTYPE),
-        )
-
-
-    # The voxels with their domain, stratigraphic unit and lithology class as columns
-    voxel_bimdf = geotop_bimdf.with_columns(
-        *voxel_domains.select("domain", "stratigraphic_unit", "lithoklasse", "grondsoort").get_columns()
-    )
-
+def cpt_sticks(SourceMesh, Style, bim, cpts, geotop_bimdf, mesh_frame, np, pl):
     # The CPTs as 2 m square sticks from their top to their base, built in RD New + NAP and moved into the
-    # voxels' site CRS
-    _half = 1.0
-    # The same box triangles as the voxels'
-    _box_faces = geotop_bimdf["mesh"][0]["faces"]
-    _cpt_rows = cpts.group_by("bro_id").agg(pl.first("x", "y"), pl.max("z").alias("top"), pl.min("z").alias("base"))
-    _x0, _x1 = pl.col("x") - _half, pl.col("x") + _half
-    _y0, _y1 = pl.col("y") - _half, pl.col("y") + _half
-    _z0, _z1 = pl.col("base"), pl.col("top")
-    cpt_sticks = bpl.to_crs(
-        bpl.BimDataFrame(
-            _cpt_rows.select(
-                id=pl.col("bro_id"),
-                name=pl.col("bro_id"),
-                **{"class": pl.lit("CPT").cast(pl.Categorical)},
-                mesh=pl.struct(
-                    vertices=pl.concat_list(
-                        _x0, _y0, _z0, _x1, _y0, _z0, _x1, _y1, _z0, _x0, _y1, _z0,
-                        _x0, _y0, _z1, _x1, _y0, _z1, _x1, _y1, _z1, _x0, _y1, _z1,
-                    ),
-                    faces=pl.lit(_box_faces, dtype=pl.List(pl.UInt32)),
-                    styles=pl.concat_list(
-                        pl.struct(name=pl.lit("CPT"), rgba=pl.lit([0.15, 0.15, 0.15, 1.0]).list.to_array(4), face_count=pl.lit(12, dtype=pl.UInt32))
-                    ),
-                ).cast(bpl.MESH_DTYPE),
-                bbox=pl.struct(xmin=_x0, ymin=_y0, zmin=_z0, xmax=_x1, ymax=_y1, zmax=_z1),
-            ),
-            crs="EPSG:7415",
-        ),
-        geotop_bimdf.crs,
+    # voxels' site CRS. Corners 0-3 are at the base and 4-7 at the top, each counterclockwise from the south-west.
+    _corners = np.array([[-1, -1, 0], [1, -1, 0], [1, 1, 0], [-1, 1, 0], [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]])
+    _faces = np.array(
+        [[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]]
     )
-    return cpt_sticks, styled_bimdf, voxel_bimdf
+    _cpt_rows = cpts.group_by("bro_id").agg(pl.first("x", "y"), pl.max("z").alias("top"), pl.min("z").alias("base"))
+    _meshes = [
+        SourceMesh(_corners * [1, 1, _top - _base] + [_x, _y, _base], _faces, [(Style("CPT", (0.15, 0.15, 0.15, 1.0)), len(_faces))])
+        for _x, _y, _top, _base in _cpt_rows.select("x", "y", "top", "base").iter_rows()
+    ]
+    cpt_sticks = bim.to_crs(
+        bim.set_crs(
+            _cpt_rows.select(id="bro_id", name="bro_id", **{"class": pl.lit("CPT").cast(pl.Categorical)}).hstack(
+                mesh_frame(_meshes, unit=1.0)
+            ),
+            "EPSG:7415",
+        ),
+        bim.bim_crs(geotop_bimdf),
+    )
+    return (cpt_sticks,)
 
 
 @app.cell(hide_code=True)
